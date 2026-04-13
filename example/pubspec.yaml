@@ -1,0 +1,8 @@
+name: pdf_example
+description: An example showing pure dart sdk with pdf
+environment:
+  sdk: ^3.1.0
+dependencies:
+  dart_pretext:
+    path: ../
+  pdf: ^3.10.8
