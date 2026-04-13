@@ -4,3 +4,6 @@
 - Added framework-agnostic `Font` abstraction for custom measurement adapters.
 - Added text preparation, line breaking, and line materialization APIs.
 - Added examples and tests for Dart SDK usage.
+
+## 1.1.1
+ - Added proper examples
