@@ -57,8 +57,7 @@ class TextAnalysis extends MergedSegmentation {
 }
 
 class AnalysisProfile {
-  final bool carryCJKAfterClosingQuote;
-  AnalysisProfile({this.carryCJKAfterClosingQuote = true});
+  const AnalysisProfile();
 }
 
 class WhiteSpaceProfile {
@@ -114,7 +113,7 @@ final _segmentSplitterRe = RegExp(r'[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]+|\s+', unico
 
 bool isCJK(String s) {
   for (int i = 0; i < s.length; i++) {
-    int c = s.codeUnitAt(i);
+    final int c = s.codeUnitAt(i);
     if ((c >= 0x4E00 && c <= 0x9FFF) ||
         (c >= 0x3400 && c <= 0x4DBF) ||
         (c >= 0x3000 && c <= 0x303F) ||
@@ -128,18 +127,73 @@ bool isCJK(String s) {
   return false;
 }
 
-final leftStickyPunctuation = {
-  '.', ',', '!', '?', ':', ';', ')', ']', '}', '%', '"', '”', '’', '»', '›', '…'
+// ---------------------------------------------------------------------------
+// Line-break prohibition (kinsoku shori)
+//
+// Some characters may never begin a line -- closing brackets, trailing
+// punctuation, the Japanese small kana and sound marks -- and some may never
+// end one. For Latin text the segmenter glues `word,` into a single segment so
+// the question never arises. CJK runs are broken per-grapheme, so the same
+// rules have to be enforced at the break site as well; see
+// `appendBreakableSegmentFrom` in line_break.dart.
+// ---------------------------------------------------------------------------
+
+const prohibitedLineStart = {
+  // Latin trailing punctuation.
+  '.', ',', '!', '?', ':', ';', ')', ']', '}', '%',
+  '"', '”', '’', '»', '›', '…',
+  // CJK trailing punctuation and closing brackets.
+  '。', '、', '，', '．', '！', '？', '：', '；',
+  '）', '］', '｝', '」', '』', '〉', '》',
+  '】', '〕', '・', '･',
+  // Japanese small kana, sound marks and iteration marks.
+  'ー', '々', 'ゝ', 'ゞ', 'ヽ', 'ヾ',
+  'っ', 'ッ', 'ゃ', 'ゅ', 'ょ', 'ャ', 'ュ', 'ョ',
+  'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ',
+  'ァ', 'ィ', 'ゥ', 'ェ', 'ォ',
+  '゛', '゜',
 };
+
+const prohibitedLineEnd = {
+  '(', '[', '{', '“', '‘', '«', '‹',
+  '（', '［', '｛', '「', '『', '〈', '《',
+  '【', '〔',
+};
+
+/// Whether [grapheme] is forbidden from starting a line.
+bool isProhibitedLineStart(String grapheme) =>
+    prohibitedLineStart.contains(grapheme);
+
+/// Whether [grapheme] is forbidden from ending a line.
+bool isProhibitedLineEnd(String grapheme) =>
+    prohibitedLineEnd.contains(grapheme);
+
+/// Whether [segment] contains any character that constrains where a line may
+/// break inside it. Used to decide whether a breakable run needs its graphemes
+/// retained for the prohibition check.
+bool containsBreakProhibitedChar(String segment) {
+  for (final ch in segment.characters) {
+    if (prohibitedLineStart.contains(ch) || prohibitedLineEnd.contains(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 bool isLeftStickyPunctuationSegment(String segment) {
   bool sawPunctuation = false;
-  for (int i = 0; i < segment.length; i++) {
-    if (leftStickyPunctuation.contains(segment[i])) {
-      sawPunctuation = true;
-      continue;
-    }
-    return false;
+  for (final ch in segment.characters) {
+    if (!prohibitedLineStart.contains(ch)) return false;
+    sawPunctuation = true;
+  }
+  return sawPunctuation;
+}
+
+bool isRightStickyPunctuationSegment(String segment) {
+  bool sawPunctuation = false;
+  for (final ch in segment.characters) {
+    if (!prohibitedLineEnd.contains(ch)) return false;
+    sawPunctuation = true;
   }
   return sawPunctuation;
 }
@@ -175,7 +229,7 @@ class SegmentationPiece {
 
 List<SegmentationPiece> splitSegmentByBreakKind(
     String segment, bool isWordLike, int start, WhiteSpaceProfile profile) {
-  List<SegmentationPiece> pieces = [];
+  final List<SegmentationPiece> pieces = [];
   SegmentBreakKind? currentKind;
   String currentText = '';
   int currentStart = start;
@@ -186,7 +240,13 @@ List<SegmentationPiece> splitSegmentByBreakKind(
     final kind = classifySegmentBreakChar(ch, profile);
     final wordLike = kind == SegmentBreakKind.text && isWordLike;
 
-    if (currentKind != null && kind == currentKind && wordLike == currentWordLike) {
+    // Consecutive characters of the same kind coalesce into one segment --
+    // except hard breaks, where each newline has to stay addressable so that a
+    // blank line between two of them survives layout.
+    if (currentKind != null &&
+        kind == currentKind &&
+        wordLike == currentWordLike &&
+        kind != SegmentBreakKind.hardBreak) {
       currentText += ch;
       offset += ch.length;
       continue;
@@ -223,37 +283,87 @@ MergedSegmentation buildMergedSegmentation(
   AnalysisProfile profile,
   WhiteSpaceProfile whiteSpaceProfile,
 ) {
-  List<String> mergedTexts = [];
-  List<bool> mergedWordLike = [];
-  List<SegmentBreakKind> mergedKinds = [];
-  List<int> mergedStarts = [];
+  final List<String> mergedTexts = [];
+  final List<bool> mergedWordLike = [];
+  final List<SegmentBreakKind> mergedKinds = [];
+  final List<int> mergedStarts = [];
+
+  // An opening bracket may not end a line, so it is held back and glued onto
+  // the text it introduces rather than emitted as a segment of its own.
+  String? pendingOpener;
+  int pendingOpenerStart = 0;
+
+  void flushPendingOpener() {
+    if (pendingOpener == null) return;
+    mergedTexts.add(pendingOpener!);
+    mergedWordLike.add(false);
+    mergedKinds.add(SegmentBreakKind.text);
+    mergedStarts.add(pendingOpenerStart);
+    pendingOpener = null;
+  }
 
   final matches = _segmentSplitterRe.allMatches(normalized);
   int globalIndex = 0;
 
   for (final match in matches) {
-    String segmentText = match.group(0)!;
-    bool wordLike = _wordLikeRe.hasMatch(segmentText);
+    final String segmentText = match.group(0)!;
+    final bool wordLike = _wordLikeRe.hasMatch(segmentText);
 
     for (var piece in splitSegmentByBreakKind(
         segmentText, wordLike, globalIndex, whiteSpaceProfile)) {
-      bool isText = piece.kind == SegmentBreakKind.text;
+      final bool isText = piece.kind == SegmentBreakKind.text;
 
-      if (isText &&
-          mergedTexts.isNotEmpty &&
-          mergedKinds.last == SegmentBreakKind.text &&
-          (!piece.isWordLike && isLeftStickyPunctuationSegment(piece.text))) {
-        // Merge sticky punctuation leftwards
-        mergedTexts.last += piece.text;
-      } else {
+      if (!isText) {
+        // A space or a break ends the opener's reach.
+        flushPendingOpener();
         mergedTexts.add(piece.text);
         mergedWordLike.add(piece.isWordLike);
         mergedKinds.add(piece.kind);
         mergedStarts.add(piece.start);
+        continue;
       }
+
+      // Trailing punctuation glues onto the preceding word so that no line can
+      // begin with it.
+      if (pendingOpener == null &&
+          mergedTexts.isNotEmpty &&
+          mergedKinds.last == SegmentBreakKind.text &&
+          !piece.isWordLike &&
+          isLeftStickyPunctuationSegment(piece.text)) {
+        mergedTexts.last += piece.text;
+        continue;
+      }
+
+      // An opening bracket waits for whatever text follows it.
+      if (!piece.isWordLike && isRightStickyPunctuationSegment(piece.text)) {
+        flushPendingOpener();
+        pendingOpener = piece.text;
+        pendingOpenerStart = piece.start;
+        continue;
+      }
+
+      if (pendingOpener != null) {
+        mergedTexts.add(pendingOpener! + piece.text);
+        // Keep the word's own breakability: gluing a bracket on must not turn
+        // a breakable word into an unbreakable run that overflows a narrow
+        // measure. The bracket is kept off a line end by the prohibition
+        // check at the break site instead.
+        mergedWordLike.add(piece.isWordLike);
+        mergedKinds.add(SegmentBreakKind.text);
+        mergedStarts.add(pendingOpenerStart);
+        pendingOpener = null;
+        continue;
+      }
+
+      mergedTexts.add(piece.text);
+      mergedWordLike.add(piece.isWordLike);
+      mergedKinds.add(piece.kind);
+      mergedStarts.add(piece.start);
     }
     globalIndex += segmentText.length;
   }
+
+  flushPendingOpener();
 
   return MergedSegmentation(
       len: mergedTexts.length,
@@ -275,7 +385,7 @@ List<AnalysisChunk> compileAnalysisChunks(
     ];
   }
 
-  List<AnalysisChunk> chunks = [];
+  final List<AnalysisChunk> chunks = [];
   int startSegmentIndex = 0;
 
   for (int i = 0; i < segmentation.len; i++) {

@@ -6,6 +6,16 @@ class LineBreakCursor {
   final int graphemeIndex;
 
   LineBreakCursor({required this.segmentIndex, required this.graphemeIndex});
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LineBreakCursor &&
+          segmentIndex == other.segmentIndex &&
+          graphemeIndex == other.graphemeIndex;
+
+  @override
+  int get hashCode => Object.hash(segmentIndex, graphemeIndex);
 }
 
 class PreparedLineBreakData {
@@ -14,11 +24,22 @@ class PreparedLineBreakData {
   final List<List<double>?> breakableWidths;
   final List<List<double>?> breakablePrefixWidths;
 
+  /// Grapheme text for runs where line-break prohibition has to be enforced at
+  /// the break site -- CJK runs, and words the segmenter glued a bracket onto.
+  /// `null` everywhere else, so ordinary Latin text pays nothing for it.
+  final List<List<String>?> breakableGraphemes;
+
+  /// Advance of the hyphen that materializes when a line breaks at a soft
+  /// hyphen. Zero when the text contains no soft hyphens.
+  final double hyphenWidth;
+
   PreparedLineBreakData({
     required this.widths,
     required this.kinds,
     required this.breakableWidths,
     required this.breakablePrefixWidths,
+    required this.breakableGraphemes,
+    required this.hyphenWidth,
   });
 }
 
@@ -29,12 +50,16 @@ class InternalLayoutLine {
   final int endGraphemeIndex;
   final double width;
 
+  /// Whether this line ends at a soft hyphen and must render a hyphen glyph.
+  final bool endsWithHyphen;
+
   InternalLayoutLine({
     required this.startSegmentIndex,
     required this.startGraphemeIndex,
     required this.endSegmentIndex,
     required this.endGraphemeIndex,
     required this.width,
+    this.endsWithHyphen = false,
   });
 }
 
@@ -101,18 +126,30 @@ InternalLayoutLine? layoutNextLineRangeSimple(
   final kinds = prepared.kinds;
   final breakableWidths = prepared.breakableWidths;
   final breakablePrefixWidths = prepared.breakablePrefixWidths;
+  final breakableGraphemes = prepared.breakableGraphemes;
+  final hyphenWidth = prepared.hyphenWidth;
 
   final engineProfile = getEngineProfile();
   final double lineFitEpsilon = engineProfile.lineFitEpsilon;
+  final bool preferPrefix = engineProfile.preferPrefixWidthsForBreakableRuns;
 
   double lineW = 0.0;
   bool hasContent = false;
-  int lineStartSegmentIndex = normalizedStart.segmentIndex;
-  int lineStartGraphemeIndex = normalizedStart.graphemeIndex;
+  final int lineStartSegmentIndex = normalizedStart.segmentIndex;
+  final int lineStartGraphemeIndex = normalizedStart.graphemeIndex;
   int lineEndSegmentIndex = lineStartSegmentIndex;
   int lineEndGraphemeIndex = lineStartGraphemeIndex;
   int pendingBreakSegmentIndex = -1;
   double pendingBreakPaintWidth = 0;
+
+  bool endsAtSoftHyphen(int endSegmentIndex, int endGraphemeIndex) {
+    if (endGraphemeIndex != 0) return false;
+    final last = endSegmentIndex - 1;
+    if (last < 0 || last >= kinds.length) return false;
+    if (kinds[last] != SegmentBreakKind.softHyphen) return false;
+    // A soft hyphen at the very end of the text is never rendered.
+    return endSegmentIndex < kinds.length;
+  }
 
   InternalLayoutLine? finishLine({
     int? endSegmentIndex,
@@ -120,12 +157,18 @@ InternalLayoutLine? layoutNextLineRangeSimple(
     double? width,
   }) {
     if (!hasContent) return null;
+    final es = endSegmentIndex ?? lineEndSegmentIndex;
+    final eg = endGraphemeIndex ?? lineEndGraphemeIndex;
+    final hyphenated = endsAtSoftHyphen(es, eg);
     return InternalLayoutLine(
       startSegmentIndex: lineStartSegmentIndex,
       startGraphemeIndex: lineStartGraphemeIndex,
-      endSegmentIndex: endSegmentIndex ?? lineEndSegmentIndex,
-      endGraphemeIndex: endGraphemeIndex ?? lineEndGraphemeIndex,
-      width: width ?? lineW,
+      endSegmentIndex: es,
+      endGraphemeIndex: eg,
+      // The hyphen is charged here, in one place, so that every path that can
+      // end a line at a soft hyphen reports a width matching what it draws.
+      width: (width ?? lineW) + (hyphenated ? hyphenWidth : 0),
+      endsWithHyphen: hyphenated,
     );
   }
 
@@ -159,6 +202,49 @@ InternalLayoutLine? layoutNextLineRangeSimple(
     pendingBreakPaintWidth = lineW - segmentWidth;
   }
 
+  bool pendingBreakIsBehindCursor() {
+    return lineEndSegmentIndex > pendingBreakSegmentIndex ||
+        (lineEndSegmentIndex == pendingBreakSegmentIndex &&
+            lineEndGraphemeIndex > 0);
+  }
+
+  // Walks the break point backwards while it would strand a character that may
+  // not begin a line, or leave one that may not end a line. Bounded, so a run
+  // of nothing but prohibited characters degrades to breaking anyway rather
+  // than shunting the entire run onto the next line.
+  void retreatForProhibition(
+    int segmentIndex,
+    int breakAt,
+    List<double> gWidths,
+    List<double>? gPrefixWidths,
+  ) {
+    final graphemes = breakableGraphemes[segmentIndex];
+    if (graphemes == null) return;
+
+    final floor = (lineStartSegmentIndex == segmentIndex)
+        ? lineStartGraphemeIndex + 1
+        : 0;
+
+    int g = breakAt;
+    int guard = 0;
+    while (g > floor && guard < 8) {
+      final startsBad =
+          g < graphemes.length && isProhibitedLineStart(graphemes[g]);
+      final endsBad = g > 0 && isProhibitedLineEnd(graphemes[g - 1]);
+      if (!startsBad && !endsBad) break;
+      g--;
+      guard++;
+    }
+
+    if (g == breakAt) return;
+
+    for (int k = g; k < breakAt; k++) {
+      lineW -= _getBreakableAdvance(gWidths, gPrefixWidths, k, preferPrefix);
+    }
+    lineEndSegmentIndex = segmentIndex;
+    lineEndGraphemeIndex = g;
+  }
+
   InternalLayoutLine? appendBreakableSegmentFrom(
     int segmentIndex,
     int startGraphemeIndex,
@@ -166,12 +252,7 @@ InternalLayoutLine? layoutNextLineRangeSimple(
     final gWidths = breakableWidths[segmentIndex]!;
     final gPrefixWidths = breakablePrefixWidths[segmentIndex];
     for (int g = startGraphemeIndex; g < gWidths.length; g++) {
-      final gw = _getBreakableAdvance(
-        gWidths,
-        gPrefixWidths,
-        g,
-        engineProfile.preferPrefixWidthsForBreakableRuns,
-      );
+      final gw = _getBreakableAdvance(gWidths, gPrefixWidths, g, preferPrefix);
 
       if (!hasContent) {
         startLineAtGrapheme(segmentIndex, g, gw);
@@ -179,6 +260,7 @@ InternalLayoutLine? layoutNextLineRangeSimple(
       }
 
       if (lineW + gw > maxWidth + lineFitEpsilon) {
+        retreatForProhibition(segmentIndex, g, gWidths, gPrefixWidths);
         return finishLine();
       }
 
@@ -203,6 +285,35 @@ InternalLayoutLine? layoutNextLineRangeSimple(
         ? normalizedStart.graphemeIndex
         : 0;
 
+    // A hard break terminates the line unconditionally and is consumed, so the
+    // next line starts after it. `hasContent` is forced true so that a blank
+    // line between two consecutive breaks is still emitted.
+    if (kind == SegmentBreakKind.hardBreak) {
+      hasContent = true;
+      return finishLine(
+        endSegmentIndex: i + 1,
+        endGraphemeIndex: 0,
+        width: lineW,
+      );
+    }
+
+    // Ending a line at a soft hyphen draws a hyphen, so the hyphen has to fit
+    // inside the measure. When it does not, prefer an earlier break; when
+    // there is no earlier one, step over this break point entirely and let the
+    // word break somewhere further along.
+    if (kind == SegmentBreakKind.softHyphen &&
+        hasContent &&
+        lineW + hyphenWidth > maxWidth + lineFitEpsilon) {
+      if (pendingBreakSegmentIndex >= 0 && !pendingBreakIsBehindCursor()) {
+        return finishLine(
+          endSegmentIndex: pendingBreakSegmentIndex,
+          endGraphemeIndex: 0,
+          width: pendingBreakPaintWidth,
+        );
+      }
+      continue;
+    }
+
     if (!hasContent) {
       if (startGraphemeIndex > 0) {
         final line = appendBreakableSegmentFrom(i, startGraphemeIndex);
@@ -221,17 +332,19 @@ InternalLayoutLine? layoutNextLineRangeSimple(
     if (newW > maxWidth + lineFitEpsilon) {
       if (canBreakAfter(kind)) {
         appendWholeSegment(i, w);
+        // The break character that pushed the line over hangs past the
+        // measure: the line consumes it, but it is not part of the painted
+        // width. Charging it would make the line report wider than it draws
+        // and would throw off right- and centre-alignment.
         return finishLine(
           endSegmentIndex: i + 1,
           endGraphemeIndex: 0,
-          width: lineW,
+          width: lineW - w,
         );
       }
 
       if (pendingBreakSegmentIndex >= 0) {
-        if (lineEndSegmentIndex > pendingBreakSegmentIndex ||
-            (lineEndSegmentIndex == pendingBreakSegmentIndex &&
-                lineEndGraphemeIndex > 0)) {
+        if (pendingBreakIsBehindCursor()) {
           return finishLine();
         }
         return finishLine(
@@ -270,12 +383,19 @@ int walkPreparedLinesSimple(
     if (cursor.segmentIndex >= prepared.widths.length) break;
     final line = layoutNextLineRangeSimple(prepared, cursor, maxWidth);
     if (line == null) break;
-    lineCount++;
-    if (onLine != null) onLine(line);
-    cursor = LineBreakCursor(
+
+    final next = LineBreakCursor(
       segmentIndex: line.endSegmentIndex,
       graphemeIndex: line.endGraphemeIndex,
     );
+
+    // Every line must consume at least one grapheme. Bailing out here rather
+    // than asserting keeps a pathological input from hanging the UI thread.
+    if (next == cursor) break;
+
+    lineCount++;
+    if (onLine != null) onLine(line);
+    cursor = next;
   }
 
   return lineCount;

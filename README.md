@@ -32,7 +32,7 @@ Add to your package dependencies:
 
 ```yaml
 dependencies:
-  dart_pretext: ^1.1.0
+  dart_pretext: ^1.2.0
 ```
 
 ## Quick Start
@@ -80,14 +80,89 @@ void main() {
 
 Main exports from `package:dart_pretext/dart_pretext.dart`:
 
-- `Font`: measurement abstraction
-- `prepare(...)`: analyze text and precompute widths/break opportunities
-- `layout(...)`: fast line count + total height
-- `layoutWithLines(...)`: full line texts + cursor ranges
-- `layoutNextLine(...)`: pull-based line iteration for dynamic widths
+**Layout**
+
+- `Font`: measurement abstraction — the one method you implement
+- `prepare(...)`: analyze text and precompute widths and break opportunities
+- `layout(...)`: line count and total height, without building any line strings
+- `layoutWithLines(...)`: full line texts plus cursor ranges
+- `layoutNextLine(...)`: pull-based iteration, one line at a time, at whatever
+  width is free at that position — this is what makes non-rectangular layout
+  possible
 - `walkLineRanges(...)`: iterate ranges without allocating line strings
-- `measureNaturalWidth(...)`: widest-line width when unconstrained
-- `WhiteSpaceMode`, `SegmentBreakKind`: analysis controls and metadata
+- `measureNaturalWidth(...)`: widest line when nothing constrains the text
+
+**Configuration**
+
+- `WhiteSpaceMode`: `normal` collapses whitespace, `preWrap` preserves spaces,
+  tabs and hard line breaks
+- `EngineProfile` / `setEngineProfile(...)`: line-fit epsilon, tab size, and
+  whether mid-word breaks use prefix widths (slower, but captures kerning)
+- `setMeasurementCacheBudget(...)` / `clearMeasurementCaches()`: bound or drop
+  the per-font measurement cache
+- `SegmentBreakKind`, `isProhibitedLineStart`, `isProhibitedLineEnd`: analysis
+  metadata and the kinsoku tables
+
+## Behaviour worth knowing
+
+- **Hard breaks.** In `preWrap`, a newline ends the line and a blank line
+  between two newlines is preserved. In `normal` it collapses to a space.
+- **Soft hyphens.** A line that breaks at `U+00AD` renders a hyphen and is
+  charged its width. When the hyphen would not fit, an earlier break is
+  preferred; `LayoutLine.endsWithHyphen` tells you which lines got one.
+- **Tabs.** A tab advances `EngineProfile.tabSize` space widths. These are
+  fixed advances, not absolute tab stops — true stops need the renderer to
+  position each run independently.
+- **Hanging whitespace.** A trailing space at a break is consumed by the line
+  but excluded from its width, so `LayoutLine.width` is what the line draws.
+- **Line-break prohibition.** No line begins with a closing bracket, trailing
+  punctuation or a small kana, and none ends with an opening bracket.
+
+## Limitations
+
+Each of these is a real gap rather than an edge case, and several decide
+whether the engine fits a given job.
+
+### Not implemented
+
+- **No bidirectional reordering.** The Unicode bidirectional algorithm
+  (UAX #9) is absent, so break positions in mixed Arabic/Latin/digit runs are
+  decided on logical order rather than visual order. Reordering *within* a line
+  is left to whatever renders it.
+- **No hyphenation dictionary.** Only explicit soft hyphens (`U+00AD`) create
+  break opportunities inside a word; there is no automatic hyphenation.
+- **No rich text.** `prepare` takes one string measured with one `Font`. There
+  is no way to give part of the text a different style.
+
+### Approximations
+
+- **Line breaking is greedy, not optimal.** Lines are filled first-fit. A
+  total-fit breaker (Knuth–Plass) would produce more even paragraphs and make
+  better use of hyphenation.
+- **Segments are measured in isolation and summed**, so a kerning pair spanning
+  a segment boundary is measured slightly wide. Sub-pixel for most Latin fonts;
+  more significant for scripts with contextual shaping, where a join across a
+  boundary is measured as if it were not joined.
+- **Segmentation is regex-based, not UAX #14.** The splitter plus the kinsoku
+  tables approximate the Unicode line-breaking property table. It is accurate
+  for English and common CJK punctuation and drifts elsewhere.
+- **Tabs are fixed advances, not tab stops.** A tab advances
+  `EngineProfile.tabSize` space widths. Absolute tab stops need the renderer to
+  position each run on a line independently, which this API does not express.
+- **Kinsoku retreat is bounded** to eight graphemes, so a longer run of
+  characters that may not begin a line breaks anyway rather than moving the
+  whole run down.
+
+### Behaviour worth knowing
+
+- **A trailing newline does not produce a trailing empty line.** In `preWrap`,
+  `"abc\n"` is one line. This is deliberate and consistent between the counting
+  and materializing APIs, but it differs from `TextPainter`.
+- **The measurement cache is global**, keyed by `Font` and bounded by
+  `setMeasurementCacheBudget`. It is shared process-wide, so a `Font` whose
+  `==` is unstable will thrash it.
+- **`Font.measureWidth` decides everything.** The engine is exactly as accurate
+  as the adapter you give it.
 
 ## Using with package:pdf
 
@@ -99,22 +174,6 @@ See [example/pdf_example.dart](example/pdf_example.dart) for a complete adapter 
 - `flutter_pretext`: Flutter widget layer that depends on `dart_pretext`
 
 This separation keeps core layout deterministic and reusable in servers, CLI pipelines, and document rendering.
-
-## Publishing Notes
-
-To maximize pub.dev score and publish confidence:
-
-- Keep `README.md` and `CHANGELOG.md` updated per release
-- Add a `LICENSE` file before publishing
-- Ensure `pubspec.yaml` links (`homepage`, `repository`, `issue_tracker`) point to the final repo
-- Run:
-
-```bash
-dart format .
-dart analyze
-dart test
-dart pub publish --dry-run
-```
 
 ## Credits
 

@@ -30,17 +30,17 @@ class Rect {
 //  trimming from the left or right accordingly.
 // ─────────────────────────────────────────────
 
-class _ObstacleLine {
+class ObstacleLine {
   final String text;
   final double left; // x offset to render at
   final double top; // y offset to render at
-  _ObstacleLine({required this.text, required this.left, required this.top});
+  ObstacleLine({required this.text, required this.left, required this.top});
 }
 
-class _ObstacleLayoutResult {
-  final List<_ObstacleLine> lines;
+class ObstacleLayoutResult {
+  final List<ObstacleLine> lines;
   final double height;
-  _ObstacleLayoutResult({required this.lines, required this.height});
+  ObstacleLayoutResult({required this.lines, required this.height});
 }
 
 /// Returns the (leftIndent, rightCut) that obstacles impose on a line
@@ -75,13 +75,13 @@ class _ObstacleLayoutResult {
   return (leftIndent, rightCut);
 }
 
-_ObstacleLayoutResult layoutWithObstacles(
+ObstacleLayoutResult layoutWithObstacles(
   PreparedText prepared,
   double blockWidth,
   double lineHeight,
   List<Rect> obstacles,
 ) {
-  final lines = <_ObstacleLine>[];
+  final lines = <ObstacleLine>[];
   LayoutCursor cursor = LayoutCursor(segmentIndex: 0, graphemeIndex: 0);
   double y = 0;
 
@@ -98,12 +98,12 @@ _ObstacleLayoutResult layoutWithObstacles(
     final line = layoutNextLine(prepared, cursor, available);
     if (line == null) break;
 
-    lines.add(_ObstacleLine(text: line.text, left: leftIndent, top: y));
+    lines.add(ObstacleLine(text: line.text, left: leftIndent, top: y));
     cursor = line.end;
     y += lineHeight;
   }
 
-  return _ObstacleLayoutResult(lines: lines, height: y);
+  return ObstacleLayoutResult(lines: lines, height: y);
 }
 
 // ─────────────────────────────────────────────

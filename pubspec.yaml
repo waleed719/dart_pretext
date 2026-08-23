@@ -1,6 +1,6 @@
 name: dart_pretext
-description: "A high-performance text dynamics engine and layout framework for native Dart, with no dependencies."
-version: 1.1.0
+description: "Framework-agnostic text analysis and line-layout engine for Dart: Unicode segmentation, cached measurement, and pull-based line breaking."
+version: 1.2.0
 homepage: https://github.com/waleed719/flutter_pretext
 repository: https://github.com/waleed719/flutter_pretext
 issue_tracker: https://github.com/waleed719/flutter_pretext/issues
@@ -13,3 +13,9 @@ dependencies:
 dev_dependencies:
   test: ^1.24.0
   lints: ^3.0.0
+
+topics:
+  - text
+  - typography
+  - layout
+  - line-breaking

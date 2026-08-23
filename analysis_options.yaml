@@ -1,0 +1,7 @@
+include: package:lints/recommended.yaml
+
+linter:
+  rules:
+    - prefer_final_locals
+    - avoid_unused_constructor_parameters
+    - unnecessary_lambdas

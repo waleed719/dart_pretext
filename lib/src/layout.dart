@@ -4,6 +4,7 @@ import 'analysis.dart';
 import 'measurement.dart';
 import 'font.dart';
 import 'line_break.dart';
+
 export 'line_break.dart' show LineBreakCursor;
 export 'analysis.dart' show WhiteSpaceMode;
 
@@ -22,10 +23,21 @@ class LayoutCursor {
 
   LineBreakCursor toLineBreak() =>
       LineBreakCursor(segmentIndex: segmentIndex, graphemeIndex: graphemeIndex);
+
   factory LayoutCursor.fromLineBreak(LineBreakCursor cursor) => LayoutCursor(
-    segmentIndex: cursor.segmentIndex,
-    graphemeIndex: cursor.graphemeIndex,
-  );
+        segmentIndex: cursor.segmentIndex,
+        graphemeIndex: cursor.graphemeIndex,
+      );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LayoutCursor &&
+          segmentIndex == other.segmentIndex &&
+          graphemeIndex == other.graphemeIndex;
+
+  @override
+  int get hashCode => Object.hash(segmentIndex, graphemeIndex);
 }
 
 class LayoutLineRange {
@@ -41,13 +53,21 @@ class LayoutLineRange {
 }
 
 class LayoutLine extends LayoutLineRange {
+  /// The text to draw for this line, including the hyphen materialized by a
+  /// soft-hyphen break and the spaces a tab expands to.
   final String text;
+
+  /// Whether this line ends at a soft hyphen. The hyphen is already present in
+  /// [text]; this flag is exposed for renderers that need to treat it
+  /// specially (justification, for instance, should not stretch into it).
+  final bool endsWithHyphen;
 
   LayoutLine({
     required this.text,
     required super.width,
     required super.start,
     required super.end,
+    this.endsWithHyphen = false,
   });
 }
 
@@ -63,30 +83,40 @@ class LayoutLinesResult extends LayoutResult {
 
 class PreparedText extends PreparedLineBreakData {
   final List<String> segments;
+
   PreparedText({
     required this.segments,
     required super.widths,
     required super.kinds,
     required super.breakableWidths,
     required super.breakablePrefixWidths,
+    required super.breakableGraphemes,
+    required super.hyphenWidth,
   });
+
+  bool get isEmpty => widths.isEmpty;
 }
 
+/// Analyzes [text] and precomputes the widths and break opportunities the
+/// layout functions need. This is the expensive step: it measures once per
+/// distinct segment, then every subsequent layout at any width is arithmetic.
 PreparedText prepare(
   String text,
   Font font, {
   WhiteSpaceMode whiteSpace = WhiteSpaceMode.normal,
 }) {
-  final profile = AnalysisProfile();
+  const profile = AnalysisProfile();
   final analysis = analyzeText(text, profile, whiteSpace: whiteSpace);
 
   if (analysis.len == 0) {
     return PreparedText(
-      segments: [],
-      widths: [],
-      kinds: [],
-      breakableWidths: [],
-      breakablePrefixWidths: [],
+      segments: const [],
+      widths: const [],
+      kinds: const [],
+      breakableWidths: const [],
+      breakablePrefixWidths: const [],
+      breakableGraphemes: const [],
+      hyphenWidth: 0,
     );
   }
 
@@ -97,19 +127,44 @@ PreparedText prepare(
   final List<SegmentBreakKind> kinds = [];
   final List<List<double>?> breakableWidths = [];
   final List<List<double>?> breakablePrefixWidths = [];
+  final List<List<String>?> breakableGraphemes = [];
   final List<String> segments = [];
+
+  double hyphenWidth = 0;
+  double? singleTabAdvance;
 
   for (int m = 0; m < analysis.len; m++) {
     final segText = analysis.texts[m];
     final segKind = analysis.kinds[m];
 
+    // A hard break has no advance. A soft hyphen has none either on the lines
+    // that pass through it -- it only costs a glyph when the line actually
+    // breaks there, which the breaker charges separately via [hyphenWidth].
     if (segKind == SegmentBreakKind.softHyphen ||
-        segKind == SegmentBreakKind.hardBreak ||
-        segKind == SegmentBreakKind.tab) {
+        segKind == SegmentBreakKind.hardBreak) {
+      if (segKind == SegmentBreakKind.softHyphen && hyphenWidth == 0) {
+        hyphenWidth = getSegmentMetrics('-', cache, font).width;
+      }
       widths.add(0);
       kinds.add(segKind);
       breakableWidths.add(null);
       breakablePrefixWidths.add(null);
+      breakableGraphemes.add(null);
+      segments.add(segText);
+      continue;
+    }
+
+    // True tab stops require the renderer to position each run on the line
+    // independently. Until it can, a tab is a fixed advance of `tabSize`
+    // spaces, which measures and draws consistently.
+    if (segKind == SegmentBreakKind.tab) {
+      singleTabAdvance ??=
+          getSegmentMetrics(' ', cache, font).width * engineProfile.tabSize;
+      widths.add(singleTabAdvance * segText.length);
+      kinds.add(segKind);
+      breakableWidths.add(null);
+      breakablePrefixWidths.add(null);
+      breakableGraphemes.add(null);
       segments.add(segText);
       continue;
     }
@@ -119,21 +174,25 @@ PreparedText prepare(
     kinds.add(segKind);
     segments.add(segText);
 
-    if (analysis.isWordLike[m] && segText.length > 1) {
-      final gWidths = getSegmentGraphemeWidths(
-        segText,
-        segMetrics,
-        cache,
-        font,
-      );
-      breakableWidths.add(gWidths);
-      final gpuPrefixWidths = engineProfile.preferPrefixWidthsForBreakableRuns
+    // A run may be broken mid-word if it is word-like, or if it is CJK, where
+    // there are no spaces to break at in the first place.
+    final cjk = isCJK(segText);
+    if ((analysis.isWordLike[m] || cjk) && segText.length > 1) {
+      breakableWidths
+          .add(getSegmentGraphemeWidths(segText, segMetrics, cache, font));
+      breakablePrefixWidths.add(engineProfile.preferPrefixWidthsForBreakableRuns
           ? getSegmentGraphemePrefixWidths(segText, segMetrics, cache, font)
-          : null;
-      breakablePrefixWidths.add(gpuPrefixWidths);
+          : null);
+      // Graphemes are retained only where a mid-run break could land on a
+      // character that may not begin or end a line -- CJK runs, and the Latin
+      // words the segmenter glued a bracket onto.
+      breakableGraphemes.add(containsBreakProhibitedChar(segText)
+          ? segText.characters.toList(growable: false)
+          : null);
     } else {
       breakableWidths.add(null);
       breakablePrefixWidths.add(null);
+      breakableGraphemes.add(null);
     }
   }
 
@@ -143,9 +202,13 @@ PreparedText prepare(
     kinds: kinds,
     breakableWidths: breakableWidths,
     breakablePrefixWidths: breakablePrefixWidths,
+    breakableGraphemes: breakableGraphemes,
+    hyphenWidth: hyphenWidth,
   );
 }
 
+/// Counts the lines [prepared] occupies at [maxWidth] without materializing any
+/// line text. This is the cheap query -- use it for fitting searches.
 LayoutResult layout(PreparedText prepared, double maxWidth, double lineHeight) {
   final count = countPreparedLines(prepared, maxWidth);
   return LayoutResult(lineCount: count, height: count * lineHeight);
@@ -173,6 +236,10 @@ void walkLineRanges(
   });
 }
 
+/// Width of the widest line when nothing constrains the text.
+///
+/// Hard breaks still apply, so a paragraph with newlines reports the widest of
+/// its lines rather than the width of the whole string.
 double measureNaturalWidth(PreparedText prepared) {
   double maxW = 0;
   walkLineRanges(prepared, double.infinity, (line) {
@@ -181,78 +248,84 @@ double measureNaturalWidth(PreparedText prepared) {
   return maxW;
 }
 
-/// Reconstructs the display string for a layout line defined by a cursor range.
+/// Reconstructs the display string for one laid-out line.
 ///
 /// Cursor semantics:
-///   - (segmentIndex, graphemeIndex=0)  → start of that segment
-///   - (segmentIndex, graphemeIndex=N)  → N graphemes into that segment (used
-///     only for the start cursor when mid-word breaking occurred)
+///   - `(segmentIndex, 0)` is the boundary before that segment.
+///   - `(segmentIndex, n)` with n > 0 is n graphemes into that segment, which
+///     happens only where a line broke mid-run.
 ///
-/// End cursor semantics (endSegment, endGraph):
-///   - endGraph == 0  → line ends at the boundary BEFORE segment[endSegment];
-///                       the inclusive range is segments[startSegment..endSegment-1]
-///   - endGraph >  0  → line ends after the first `endGraph` graphemes of
-///                       segment[endSegment]; segments[startSegment..endSegment]
-///                       are all (partially) included
-///
-/// The old implementation had a subtle double-emission bug: it ran the
-/// `for i < endSegment` loop (which included full segments up to endSegment-1)
-/// AND then fired an `endGraph > 0` block for `segments[endSegment]`.  When
-/// the two regions overlapped — e.g. startSegment == endSegment and both the
-/// loop and the tail block targeted the same segment — characters were emitted
-/// twice.  The fix is to unify everything into a single segment-by-segment
-/// pass that computes [from, to) grapheme slices per segment consistently.
-String _buildLineTextFromRange(
-  List<String> segments,
-  List<SegmentBreakKind> kinds,
-  int startSegment,
-  int startGraph,
-  int endSegment,
-  int endGraph,
-) {
-  // Determine the index of the last segment that contributes characters.
-  //   endGraph == 0  → last contributing segment is endSegment - 1
-  //   endGraph >  0  → last contributing segment is endSegment itself
+/// So the last segment contributing characters is `endSegment - 1` when
+/// `endGraph == 0`, and `endSegment` itself otherwise. Everything is emitted
+/// in a single pass that computes a `[from, to)` grapheme slice per segment;
+/// the two-loop version this replaced could emit the same characters twice
+/// when the start and end segments coincided.
+String _buildLineText(PreparedText prepared, InternalLayoutLine line) {
+  final segments = prepared.segments;
+  final kinds = prepared.kinds;
+
+  final int startSegment = line.startSegmentIndex;
+  final int startGraph = line.startGraphemeIndex;
+  final int endSegment = line.endSegmentIndex;
+  final int endGraph = line.endGraphemeIndex;
+
   final int lastSeg = endGraph > 0 ? endSegment : endSegment - 1;
+  if (lastSeg < startSegment) return line.endsWithHyphen ? '-' : '';
 
-  if (lastSeg < startSegment) return ''; // empty / degenerate line
-
-  String text = '';
+  final tabSize = getEngineProfile().tabSize;
+  final buffer = StringBuffer();
 
   for (int i = startSegment; i <= lastSeg; i++) {
     if (i >= segments.length) break;
 
-    // Soft hyphens are invisible; hard breaks / tabs have zero width and are
-    // not rendered as glyphs.
-    if (kinds[i] == SegmentBreakKind.softHyphen ||
-        kinds[i] == SegmentBreakKind.hardBreak ||
-        kinds[i] == SegmentBreakKind.tab) {
+    final kind = kinds[i];
+
+    // Soft hyphens and hard breaks have no glyph of their own. A break that
+    // lands on a soft hyphen renders it via [line.endsWithHyphen] below.
+    if (kind == SegmentBreakKind.softHyphen ||
+        kind == SegmentBreakKind.hardBreak) {
+      continue;
+    }
+
+    // A collapsible space that ends the line hangs past the measure and is not
+    // painted, matching the width the breaker reported for the line.
+    // Preserved whitespace stays, because preserving it is the point.
+    if (kind == SegmentBreakKind.space && i == lastSeg && endGraph == 0) {
+      continue;
+    }
+
+    // Tabs advance a fixed number of space widths, so they draw as that many
+    // spaces and stay consistent with the width `prepare` charged for them.
+    if (kind == SegmentBreakKind.tab) {
+      buffer.write(' ' * (segments[i].length * tabSize));
       continue;
     }
 
     final seg = segments[i];
 
-    // The grapheme range [from, to) within this segment:
-    //   • `from` is non-zero only for the very first segment when we started
-    //     mid-word (i.e. after a mid-word line break on the previous line).
-    //   • `to` is finite only for the very last segment when the line ends
-    //     mid-word.
+    // `from` is non-zero only for the first segment, when the previous line
+    // broke mid-run. `to` is finite only for the last, when this line does.
     final int from = (i == startSegment) ? startGraph : 0;
     final int? to = (i == lastSeg && endGraph > 0) ? endGraph : null;
 
     if (from == 0 && to == null) {
-      // Common fast path: include the entire segment string directly.
-      text += seg;
-    } else {
-      final chars = seg.characters;
-      final skipped = chars.skip(from);
-      text += (to != null) ? skipped.take(to - from).string : skipped.string;
+      buffer.write(seg);
+      continue;
     }
+
+    final skipped = seg.characters.skip(from);
+    buffer.write(to != null ? skipped.take(to - from).string : skipped.string);
   }
 
-  return text;
+  if (line.endsWithHyphen) buffer.write('-');
+  return buffer.toString();
 }
 
+/// Lays out one line starting at [start], fitting [maxWidth].
+///
+/// Pull-based: ask for each line with whatever width is available at that
+/// vertical position. This is what makes flowing text around obstacles or into
+/// a shape possible.
 LayoutLine? layoutNextLine(
   PreparedText prepared,
   LayoutCursor start,
@@ -265,18 +338,10 @@ LayoutLine? layoutNextLine(
   );
   if (line == null) return null;
 
-  final text = _buildLineTextFromRange(
-    prepared.segments,
-    prepared.kinds,
-    line.startSegmentIndex,
-    line.startGraphemeIndex,
-    line.endSegmentIndex,
-    line.endGraphemeIndex,
-  );
-
   return LayoutLine(
-    text: text,
+    text: _buildLineText(prepared, line),
     width: line.width,
+    endsWithHyphen: line.endsWithHyphen,
     start: LayoutCursor(
       segmentIndex: line.startSegmentIndex,
       graphemeIndex: line.startGraphemeIndex,
@@ -293,15 +358,26 @@ LayoutLinesResult layoutWithLines(
   double maxWidth,
   double lineHeight,
 ) {
-  List<LayoutLine> lines = [];
-  LayoutCursor cursor = LayoutCursor(segmentIndex: 0, graphemeIndex: 0);
+  final lines = <LayoutLine>[];
 
-  while (cursor.segmentIndex < prepared.widths.length) {
-    final nLine = layoutNextLine(prepared, cursor, maxWidth);
-    if (nLine == null) break;
-    lines.add(nLine);
-    cursor = nLine.end;
-  }
+  walkPreparedLinesSimple(prepared, maxWidth, (line) {
+    lines.add(
+      LayoutLine(
+        text: _buildLineText(prepared, line),
+        width: line.width,
+        endsWithHyphen: line.endsWithHyphen,
+        start: LayoutCursor(
+          segmentIndex: line.startSegmentIndex,
+          graphemeIndex: line.startGraphemeIndex,
+        ),
+        end: LayoutCursor(
+          segmentIndex: line.endSegmentIndex,
+          graphemeIndex: line.endGraphemeIndex,
+        ),
+      ),
+    );
+  });
+
   return LayoutLinesResult(
     lineCount: lines.length,
     height: lines.length * lineHeight,
